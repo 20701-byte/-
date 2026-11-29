@@ -1,26 +1,20 @@
 import os
 import pickle
+import numpy as np
 import streamlit as st
-from Orange.data import Domain, Table
 
-# ---------------------------------------------------------
-# 1. 페이지 기본 설정
-# ---------------------------------------------------------
 st.set_page_config(
     page_title="서울 지하철 혼잡도 신호등",
     page_icon="🚇",
     layout="wide",
 )
 
-# 모델 내부 instances 테이블이 비어 있을 경우를 대비한 1·2호선 50개 역 기본 정보
 DEFAULT_STATIONS = [
-    # 1호선 (연번 1~10, 고유역번호 150~159)
     (1, "1호선", 150, "서울역(1)"), (2, "1호선", 151, "시청(1)"),
     (3, "1호선", 152, "종각"), (4, "1호선", 153, "종로3가(1)"),
     (5, "1호선", 154, "종로5가"), (6, "1호선", 155, "동대문(1)"),
     (7, "1호선", 156, "신설동(1)"), (8, "1호선", 157, "제기동"),
     (9, "1호선", 158, "청량리"), (10, "1호선", 159, "동묘앞(1)"),
-    # 2호선 (연번 11~50, 고유역번호 201~240)
     (11, "2호선", 201, "시청(2)"), (12, "2호선", 202, "을지로입구"),
     (13, "2호선", 203, "을지로3가(2)"), (14, "2호선", 204, "을지로4가(2)"),
     (15, "2호선", 205, "동대문역사문화공원(2)"), (16, "2호선", 206, "신당(2)"),
@@ -43,7 +37,6 @@ DEFAULT_STATIONS = [
     (49, "2호선", 239, "홍대입구"), (50, "2호선", 240, "신촌"),
 ]
 
-# 주요 환승역 목록 (환승 통로·엘리베이터 안내 분기용)
 TRANSFER_STATIONS = {
     "서울역(1)", "시청(1)", "종로3가(1)", "동대문(1)", "신설동(1)", "청량리", "동묘앞(1)",
     "시청(2)", "을지로3가(2)", "을지로4가(2)", "동대문역사문화공원(2)", "신당(2)",
@@ -53,33 +46,44 @@ TRANSFER_STATIONS = {
 }
 
 
-# ---------------------------------------------------------
-# 2. Orange3 모델 로드 및 역 카탈로그 추출
-# ---------------------------------------------------------
+class _DummyObj:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+
+
+class _OrangeFreeUnpickler(pickle.Unpickler):
+    """orange3 패키지 없이도 .pkcls 내부 가중치와 역 데이터를 읽어오는 로더"""
+    def find_class(self, module, name):
+        if module.startswith("numpy") or module == "builtins":
+            return super().find_class(module, name)
+        return _DummyObj
+
+
 @st.cache_resource
 def load_model(model_bytes=None, model_path="subway_crowd_model.pkcls"):
     if model_bytes is not None:
-        return pickle.loads(model_bytes)
+        return _OrangeFreeUnpickler(io.BytesIO(model_bytes)).load()
     with open(model_path, "rb") as f:
-        return pickle.load(f)
+        return _OrangeFreeUnpickler(f).load()
 
 
 def get_station_catalog(model):
-    """모델에 내장된 instances 테이블에서 역 메타데이터를 추출"""
     catalog = []
     inst = getattr(model, "instances", None)
-    if inst is not None and len(inst) > 0:
+    if inst is not None and hasattr(inst, "X") and hasattr(inst, "metas"):
         try:
-            orig_domain = getattr(model, "original_domain", None)
-            line_values = orig_domain["호선"].values if orig_domain else ["1호선", "2호선"]
-            for i in range(len(inst)):
-                row = inst[i]
-                seq_no = int(row["연번"].value)
-                line_idx = int(row["호선"].value)
-                line_name = line_values[line_idx]
-                station_code = int(row["고유역번호"].value)
-                month_ts = float(row["수송연월"].value)
-                station_name = str(row["역명"].value) if "역명" in inst.domain else f"역_{station_code}"
+            X = inst.X
+            metas = inst.metas
+            for i in range(len(X)):
+                seq_no = int(X[i, 0])
+                line_name = "1호선" if int(X[i, 1]) == 0 else "2호선"
+                station_code = int(X[i, 2])
+                month_ts = float(X[i, 3])
+                station_name = str(metas[i, 0]) if metas is not None else f"역_{station_code}"
                 catalog.append({
                     "연번": seq_no,
                     "호선": line_name,
@@ -87,11 +91,11 @@ def get_station_catalog(model):
                     "역명": station_name,
                     "수송연월": month_ts,
                 })
-            return catalog
+            if catalog:
+                return catalog
         except Exception:
             pass
 
-    # Fallback (학습 기준 시점 타임스탬프: 1735689600.0)
     for seq_no, line_name, station_code, station_name in DEFAULT_STATIONS:
         catalog.append({
             "연번": seq_no,
@@ -104,26 +108,38 @@ def get_station_catalog(model):
 
 
 def predict_ridership(model, station):
-    """Orange3 도메인 전처리(Normalizer/Indicator)를 유지하며 실시간 예측"""
-    base_domain = getattr(model, "original_domain", None) or model.domain
-    input_domain = Domain(base_domain.attributes)
+    """Orange3 Normalizer·Indicator 전처리 및 MLP 신경망 추론을 순수 NumPy로 수행"""
+    skl = model.skl_model
+    coefs = skl.coefs_
+    intercepts = skl.intercepts_
 
-    # 모델의 입력 변수 개수(5개)에 맞춰 값을 자동으로 채움
-    row_dict = {
+    raw = {
         "연번": float(station["연번"]),
-        "호선": station["호선"],
+        "호선=1호선": 1.0 if station["호선"] == "1호선" else 0.0,
+        "호선=2호선": 1.0 if station["호선"] == "2호선" else 0.0,
         "고유역번호": float(station["고유역번호"]),
         "수송연월": float(station["수송연월"]),
     }
-    input_row = [row_dict.get(attr.name, 0.0) for attr in input_domain.attributes]
 
-    input_table = Table.from_list(input_domain, [input_row])
-    pred = model(input_table)
-    return max(0.0, float(pred[0]))
+    x = []
+    for attr in model.domain.attributes:
+        name = getattr(attr, "_name", "")
+        cv = getattr(attr, "_compute_value", None)
+        offset = getattr(cv, "offset", 0.0) if cv is not None else 0.0
+        factor = getattr(cv, "factor", 1.0) if cv is not None else 1.0
+        const_val = getattr(cv, "value", None) if cv is not None else None
+        val = raw.get(name, const_val if const_val is not None else 0.0)
+        x.append((val - offset) * factor)
 
-# ---------------------------------------------------------
-# 3. 대형 신호등 시각화 컴포넌트
-# ---------------------------------------------------------
+    h = np.array(x, dtype=np.float64)
+    for layer_idx, (W, b) in enumerate(zip(coefs, intercepts)):
+        h = h @ W + b
+        if layer_idx < len(coefs) - 1:
+            h = np.maximum(0.0, h)
+
+    return max(0.0, float(h[0]))
+
+
 def render_big_traffic_light(level_key, label_text, pill_color):
     is_red = level_key == "red"
     is_yellow = level_key == "yellow"
@@ -191,9 +207,6 @@ def render_big_traffic_light(level_key, label_text, pill_color):
     )
 
 
-# ---------------------------------------------------------
-# 4. 어르신·유모차 맞춤 여유 시간대 및 환승 팁
-# ---------------------------------------------------------
 def build_accessibility_tips(level_key, station_name, line_name):
     is_transfer = station_name in TRANSFER_STATIONS
 
@@ -221,7 +234,7 @@ def build_accessibility_tips(level_key, station_name, line_name):
         )
         boarding_tip = "스크린도어 바닥의 **파란색 휠체어·유모차 전용 승차 위치**에서 대기하고, 열차 문이 완전히 열린 뒤 탑승하세요."
 
-    else:  # red (혼잡)
+    else:
         time_tip = (
             "월간 승하차 인원이 매우 많은 **초혼잡 구간**입니다. 어르신·유모차 동반 시 "
             "**오전 10:30~11:30, 오후 14:00~15:30 외 시간대는 가급적 회피**하시는 것이 안전합니다."
@@ -236,13 +249,11 @@ def build_accessibility_tips(level_key, station_name, line_name):
     return time_tip, transfer_tip, boarding_tip
 
 
-# ---------------------------------------------------------
-# 5. 메인 화면 UI
-# ---------------------------------------------------------
+import io
+
 st.title("🚇 서울 지하철 역별 예상 혼잡도 신호등")
 st.caption("Orange3 신경망 모델(`subway_crowd_model.pkcls`) 기반 실시간 월간 승하차 예측 및 어르신·유모차 이동 가이드")
 
-# 모델 로드 (기본 파일명 + 한글 파일명 자동 탐색 + 사이드바 수동 업로드 지원)
 candidate_files = ["subway_crowd_model.pkcls", "지하철 역별 월별 승하차인원.pkcls"]
 found_path = next((p for p in candidate_files if os.path.exists(p)), None)
 model = None
@@ -253,14 +264,13 @@ with st.sidebar:
         st.success(f"모델 연결됨: `{found_path}`")
         model = load_model(model_path=found_path)
     else:
-        st.warning("폴더에서 `.pkcls` 모델 파일을 찾지 못했습니다. 아래에서 직접 업로드해주세요.")
+        st.warning("저장소에서 `.pkcls` 모델 파일을 찾지 못했습니다. 아래에서 직접 업로드해주세요.")
         uploaded_file = st.file_uploader("모델 파일 업로드 (.pkcls)", type=["pkcls"])
         if uploaded_file is not None:
             model = load_model(model_bytes=uploaded_file.getvalue())
 
     st.divider()
     st.subheader("🚦 신호등 인원 기준 (월간)")
-    # 학습 데이터 50개 역의 33%·67% 분위수(약 120만·200만 명)를 기본 임계값으로 설정
     green_limit = st.number_input("🟢 여유 기준 (명 미만)", value=1_200_000, step=100_000, format="%d")
     yellow_limit = st.number_input("🟡 보통 기준 (명 미만)", value=2_000_000, step=100_000, format="%d")
 
@@ -270,7 +280,6 @@ if model is None:
 
 stations = get_station_catalog(model)
 
-# 1) 호선 및 역 번호 선택
 st.subheader("1️⃣ 호선 및 역 번호 선택")
 col_line, col_station = st.columns(2)
 
@@ -290,7 +299,6 @@ with col_station:
         format_func=lambda s: f"[{s['고유역번호']}] {s['역명']}",
     )
 
-# 실시간 예측 수행
 monthly_pred = predict_ridership(model, selected_station)
 daily_pred = monthly_pred / 30.0
 
@@ -303,7 +311,6 @@ else:
 
 st.divider()
 
-# 2) 대형 신호등 + 예측 수치 + 어르신·유모차 환승 팁
 col_left, col_right = st.columns([1, 1.5], gap="large")
 
 with col_left:
