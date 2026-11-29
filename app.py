@@ -1,3 +1,4 @@
+import io
 import os
 import pickle
 import numpy as np
@@ -56,7 +57,6 @@ class _DummyObj:
 
 
 class _OrangeFreeUnpickler(pickle.Unpickler):
-    """orange3 패키지 없이도 .pkcls 내부 가중치와 역 데이터를 읽어오는 로더"""
     def find_class(self, module, name):
         if module.startswith("numpy") or module == "builtins":
             return super().find_class(module, name)
@@ -108,7 +108,6 @@ def get_station_catalog(model):
 
 
 def predict_ridership(model, station):
-    """Orange3 Normalizer·Indicator 전처리 및 MLP 신경망 추론을 순수 NumPy로 수행"""
     skl = model.skl_model
     coefs = skl.coefs_
     intercepts = skl.intercepts_
@@ -145,66 +144,41 @@ def render_big_traffic_light(level_key, label_text, pill_color):
     is_yellow = level_key == "yellow"
     is_green = level_key == "green"
 
-    def lamp_css(active, active_color, dim_color, glow_rgba):
+    def lamp_style(active, color, dim_color, glow):
         if active:
             return (
-                f"background: radial-gradient(circle at 35% 30%, #ffffff 0%, {active_color} 45%, {active_color} 100%);"
-                f"box-shadow: 0 0 36px {glow_rgba}, 0 0 72px {glow_rgba};"
-                f"border: 4px solid #ffffff;"
-                f"transform: scale(1.06);"
-                f"opacity: 1.0;"
+                f"background:radial-gradient(circle at 35% 30%,#ffffff 0%,{color} 45%,{color} 100%);"
+                f"box-shadow:0 0 36px {glow},0 0 72px {glow};"
+                f"border:4px solid #ffffff;"
+                f"opacity:1;"
             )
         return (
-            f"background: {dim_color};"
-            f"box-shadow: inset 0 6px 14px rgba(0, 0, 0, 0.7);"
-            f"border: 3px solid #2c313a;"
-            f"opacity: 0.25;"
+            f"background:{dim_color};"
+            f"box-shadow:inset 0 6px 14px rgba(0,0,0,0.7);"
+            f"border:3px solid #2c313a;"
+            f"opacity:0.25;"
         )
 
-    red_style = lamp_css(is_red, "#ff3b30", "#4a1715", "rgba(255, 59, 48, 0.85)")
-    yellow_style = lamp_css(is_yellow, "#ffcc00", "#4d3f10", "rgba(255, 204, 0, 0.85)")
-    green_style = lamp_css(is_green, "#34c759", "#143d1f", "rgba(52, 199, 89, 0.85)")
+    r_css = lamp_style(is_red, "#ff3b30", "#4a1715", "rgba(255,59,48,0.85)")
+    y_css = lamp_style(is_yellow, "#ffcc00", "#4d3f10", "rgba(255,204,0,0.85)")
+    g_css = lamp_style(is_green, "#34c759", "#143d1f", "rgba(52,199,89,0.85)")
 
-    st.markdown(
-        f"""
-        <div style="display:flex; flex-direction:column; align-items:center; padding:10px 0;">
-            <div style="
-                background: linear-gradient(150deg, #22262e, #12151a);
-                padding: 28px 36px;
-                border-radius: 38px;
-                border: 5px solid #3a404d;
-                box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                gap: 22px;
-                width: 196px;
-            ">
-                <div style="width:114px; height:114px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:800; color:#fff; transition:all 0.25s ease; {red_style}">
-                    {"혼잡" if is_red else ""}
-                </div>
-                <div style="width:114px; height:114px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:800; color:#1c1c1e; transition:all 0.25s ease; {yellow_style}">
-                    {"보통" if is_yellow else ""}
-                </div>
-                <div style="width:114px; height:114px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:800; color:#fff; transition:all 0.25s ease; {green_style}">
-                    {"여유" if is_green else ""}
-                </div>
-            </div>
-            <div style="
-                margin-top: 18px;
-                padding: 9px 26px;
-                border-radius: 999px;
-                background-color: {pill_color};
-                color: #ffffff;
-                font-size: 21px;
-                font-weight: 800;
-            ">
-                {label_text}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    r_txt = "혼잡" if is_red else ""
+    y_txt = "보통" if is_yellow else ""
+    g_txt = "여유" if is_green else ""
+
+    html = (
+        '<div style="display:flex;flex-direction:column;align-items:center;padding:10px 0;">'
+        '<div style="background:#1a1d24;padding:28px 36px;border-radius:38px;border:5px solid #3a404d;'
+        'box-shadow:0 20px 40px rgba(0,0,0,0.35);display:flex;flex-direction:column;align-items:center;gap:22px;width:196px;">'
+        f'<div style="width:114px;height:114px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;color:#ffffff;{r_css}">{r_txt}</div>'
+        f'<div style="width:114px;height:114px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;color:#1c1c1e;{y_css}">{y_txt}</div>'
+        f'<div style="width:114px;height:114px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;color:#ffffff;{g_css}">{g_txt}</div>'
+        '</div>'
+        f'<div style="margin-top:18px;padding:9px 26px;border-radius:999px;background-color:{pill_color};color:#ffffff;font-size:21px;font-weight:800;">{label_text}</div>'
+        '</div>'
     )
+    st.html(html)
 
 
 def build_accessibility_tips(level_key, station_name, line_name):
@@ -248,8 +222,6 @@ def build_accessibility_tips(level_key, station_name, line_name):
 
     return time_tip, transfer_tip, boarding_tip
 
-
-import io
 
 st.title("🚇 서울 지하철 역별 예상 혼잡도 신호등")
 st.caption("Orange3 신경망 모델(`subway_crowd_model.pkcls`) 기반 실시간 월간 승하차 예측 및 어르신·유모차 이동 가이드")
